@@ -691,6 +691,31 @@ def parse_chillquiz_html(html: str, city: str = CHILLQUIZ_CITY) -> list[dict]:
     return events
 
 
+_WOW_BOILERPLATE = re.compile(
+    r"^(подробнее|правила|страница игры|/|·|места есть|мест нет|нет мест|мало мест|"
+    r"запись в резерв|резерв)\b", re.I
+)
+
+
+def _wowquiz_title(lines: list[str], date_idx: int) -> str | None:
+    """Название игры в карточке Вау Квиз. Между названием и датой стоят
+    служебные строки (ссылки "Подробнее", "Правила", "Страница игры",
+    разделитель "/", статус "Места есть"), и их набор и число меняются от
+    версии сайта к версии. Поэтому не отсчитываем строки от даты, а:
+    1) ищем выше даты ссылку "Подробнее" — название стоит над ней;
+    2) если ссылки нет — поднимаемся от даты;
+    и в обоих случаях пропускаем служебные строки."""
+    start = date_idx - 1
+    for k in range(date_idx - 1, max(date_idx - 9, -1), -1):
+        if lines[k].lower().startswith("подробнее"):
+            start = k - 1
+            break
+    for k in range(start, max(date_idx - 10, -1), -1):
+        if not _WOW_BOILERPLATE.match(lines[k]):
+            return lines[k]
+    return None
+
+
 def parse_wowquiz_text(text: str, today: dt.date | None = None) -> list[dict]:
     """Парсер для Вау Квиз. Список сразу весь на странице (без
     пагинации). Формат одной карточки:
@@ -715,13 +740,14 @@ def parse_wowquiz_text(text: str, today: dt.date | None = None) -> list[dict]:
     n = len(lines)
     for i, l in enumerate(lines):
         m = date_re.match(l)
-        if not m or i < 4 or i + 4 >= n:
+        if not m or i < 1 or i + 4 >= n:
             continue
         day, month_name, _wd = m.groups()
         month = MONTHS_RU.get(month_name.lower())
         if not month:
             continue
-        title = lines[i - 4]
+        # если название не нашлось, всё равно показываем игру, а не теряем её
+        title = _wowquiz_title(lines, i) or "Игра"
         time_line = lines[i + 1]
         tm = re.match(r'^(\d{1,2}):(\d{2})$', time_line)
         if not tm:
