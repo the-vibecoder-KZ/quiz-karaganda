@@ -912,8 +912,6 @@ def _parse_quizplease_current_format(text: str, today: dt.date | None = None) ->
     """Вёрстка Квиз, плиз! с ноября 2026. Лента карточек по датам. Карточка:
         22 ноября                              <- заголовок группы дня
         Воскресенье · 1 игра
-        22
-        НОЯБ
         Квиз, плиз! [изи] KRG #17              <- название
         Вопросы на самые разные темы ...        <- описание
         Тематика
@@ -927,19 +925,29 @@ def _parse_quizplease_current_format(text: str, today: dt.date | None = None) ->
         Записаться
         3000 ₸/чел.
         Подробнее
+    Для ближайших дней вместо даты пишется слово и день недели:
+    "Сегодня, вс" / "·" / "17:00" (или "Завтра, пн"). Тогда дату считаем
+    от сегодняшней и сверяем по дню недели: если страница (она могла
+    открыться на сервере в другом часовом поясе) считает "сегодня" другим
+    днём, сдвигаем на сутки к тому дню, чей день недели совпал.
     Вверху страницы ещё есть полоска дат ("19 / сегодня / 20 / пт ...") —
-    её строки не похожи на карточку, потому что после них нет времени.
-    Датой карточки может быть и слово: "сегодня", "завтра"."""
+    её строки не похожи на карточку, потому что после них нет времени."""
     today = today or _today_almaty()
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     wd = "пн|вт|ср|чт|пт|сб|вс"
+    # Строка с датой карточки. Варианты:
+    #   "вс, 22 ноября"   "Сегодня, вс"   "сегодня"   "Сегодня, вс · 17:00"
     date_line_re = re.compile(
-        rf"^(?:{wd}|сегодня|завтра|послезавтра)(?:,\s*(\d{{1,2}}) ([а-яё]+))?$", re.I
+        rf"^(?:(?P<wd1>{wd})|(?P<rel>сегодня|завтра|послезавтра))"
+        rf"(?:,\s*(?:(?P<wd2>{wd})|(?P<day>\d{{1,2}}) (?P<month>[а-яё]+)))?"
+        rf"(?:\s*·\s*(?P<hh>\d{{1,2}}):(?P<mm>\d{{2}}))?$",
+        re.I,
     )
     time_re = re.compile(r"^(\d{1,2}):(\d{2})$")
     price_re = re.compile(r"^([\d\s\xa0]+)\s*₸")
     title_res = [re.compile(r"KRG\s*#\s*\d+", re.I), re.compile(r"#\s*\d+")]
     offsets = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
+    weekday_num = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}
 
     events = []
     n = len(lines)
@@ -947,25 +955,38 @@ def _parse_quizplease_current_format(text: str, today: dt.date | None = None) ->
         m = date_line_re.match(l)
         if not m:
             continue
-        # дальше должно идти время (возможно, после разделителя "·")
-        j = i + 1
-        if j < n and lines[j] == "·":
-            j += 1
-        if j >= n:
-            continue
-        tm = time_re.match(lines[j])
-        if not tm:
-            continue
 
-        day_s, month_name = m.groups()
-        if day_s and MONTHS_RU.get(month_name.lower()):
+        # Время: либо в этой же строке ("... · 17:00"), либо в следующих
+        # (возможно, после разделителя "·").
+        if m.group("hh"):
+            hh, mm, j = m.group("hh"), m.group("mm"), i
+        else:
+            j = i + 1
+            if j < n and lines[j] == "·":
+                j += 1
+            if j >= n:
+                continue
+            tm = time_re.match(lines[j])
+            if not tm:
+                continue
+            hh, mm = tm.group(1), tm.group(2)
+
+        day_s, month_name = m.group("day"), m.group("month")
+        rel = (m.group("rel") or "").lower()
+        if day_s and month_name and MONTHS_RU.get(month_name.lower()):
             month = MONTHS_RU[month_name.lower()]
             game_date = dt.date(_resolve_year(month, int(day_s), today), month, int(day_s))
+        elif rel:
+            game_date = today + dt.timedelta(days=offsets[rel])
+            wd_word = (m.group("wd2") or "").lower()
+            if wd_word in weekday_num and game_date.weekday() != weekday_num[wd_word]:
+                for delta in (-1, 1):
+                    cand = game_date + dt.timedelta(days=delta)
+                    if cand.weekday() == weekday_num[wd_word]:
+                        game_date = cand
+                        break
         else:
-            word = l.split(",")[0].strip().lower()
-            if word not in offsets:
-                continue  # просто "пн" без даты — это не карточка
-            game_date = today + dt.timedelta(days=offsets[word])
+            continue  # просто "пн" без даты — это не карточка
 
         # название: ближайшая выше строка с "KRG #<номер>"
         title = None
@@ -999,8 +1020,7 @@ def _parse_quizplease_current_format(text: str, today: dt.date | None = None) ->
                 price = int(re.sub(r"[\s\xa0]", "", pm.group(1)))
                 break
 
-        when = dt.datetime(game_date.year, game_date.month, game_date.day,
-                           int(tm.group(1)), int(tm.group(2)))
+        when = dt.datetime(game_date.year, game_date.month, game_date.day, int(hh), int(mm))
         place = ", ".join(p for p in (venue, address) if p) or None
         events.append({
             "source": "Квиз, плиз!", "when": when, "title": title,
